@@ -761,56 +761,134 @@ function GDrive:openBrowse()
 end
 
 function GDrive:browse(context, folder_id, folder_name)
+    local revision = (self.browse_revision or 0) + 1
+    self.browse_revision = revision
     self:getAccessToken(context, true, function(token)
-        local network = require("network")
-        local data = network.listFiles(token, folder_id)
-        if not data then
-            self:showMessage(_("Could not list this Google Drive folder."))
-            return
-        end
-        local menu_items = {}
-        if #self.history > 0 then
-            table.insert(menu_items, {
-                text = _(".. [Back]"),
-                callback = function()
-                    if not self:isCurrentContext(context) then return end
-                    local last = table.remove(self.history)
-                    UIManager:close(self.current_menu)
-                    self:browse(context, last.id, last.name)
-                end,
-            })
-        end
-        for _, file in ipairs(data.files or {}) do
-            local item = {
-                text = (file.mimeType == "application/vnd.google-apps.folder" and "[DIR] " or "") .. file.name,
-                callback = function()
-                    if not self:isCurrentContext(context) then return end
-                    if file.mimeType == "application/vnd.google-apps.folder" then
-                        table.insert(self.history, {id = folder_id, name = folder_name})
-                        UIManager:close(self.current_menu)
-                        self:browse(context, file.id, file.name)
-                    else
-                        self:download(file, context)
-                    end
-                end,
-            }
-            table.insert(menu_items, item)
-        end
-        self.current_menu = Menu:new{ title = folder_name or "GDrive", item_table = menu_items }
-        UIManager:show(self.current_menu)
+        if self.browse_revision ~= revision then return end
+        local Trapper = require("ui/trapper")
+        Trapper:wrap(function()
+            local complete, data = Trapper:dismissableRunInSubprocess(function()
+                return require("network").listFiles(token, folder_id)
+            end, _("Loading Google Drive folder…"))
+            if not complete or self.browse_revision ~= revision or not self:isCurrentContext(context) then return end
+            if not data then
+                self:showMessage(_("Could not list this Google Drive folder."))
+                return
+            end
+            self:showBrowseMenu(context, folder_id, folder_name, data.files)
+        end)
     end)
 end
 
+function GDrive:showBrowseMenu(context, folder_id, folder_name, files)
+    local T = require("ffi/util").template
+    local folder_type = "application/vnd.google-apps.folder"
+    local file_count = 0
+    for _, file in ipairs(files) do
+        if file.mimeType ~= folder_type then file_count = file_count + 1 end
+    end
+    local selected, menu
+    local title = folder_name or "GDrive"
+    local function render(keep_page)
+        local items, menu_title = {}, title
+        local function add(text, action)
+            items[#items + 1] = { text = text, callback = function()
+                if menu == self.current_menu and self:isCurrentContext(context) then action() end
+            end }
+        end
+        if selected then
+            local picked = {}
+            for _, file in ipairs(files) do
+                if selected[file.id] then picked[#picked + 1] = file end
+            end
+            menu_title = T(_("%1 (%2 selected)"), title, #picked)
+            add(T(_("Download selected (%1)"), #picked), function()
+                if #picked == 0 then return end
+                self:showDownloadDialog(picked, context, true, function()
+                    if menu == self.current_menu and UIManager:isWidgetShown(menu) and self:isCurrentContext(context) then
+                        selected = nil
+                        render()
+                    end
+                end)
+            end)
+            if #picked == file_count then
+                add(_("Clear selection"), function()
+                    selected = {}
+                    render(true)
+                end)
+            else
+                add(_("Select all"), function()
+                    for _, file in ipairs(files) do
+                        if file.mimeType ~= folder_type then selected[file.id] = true end
+                    end
+                    render(true)
+                end)
+            end
+            add(_("Cancel selection"), function()
+                selected = nil
+                render()
+            end)
+            for _, file in ipairs(files) do
+                if file.mimeType ~= folder_type then
+                    add((selected[file.id] and "[x] " or "[ ] ") .. file.name, function()
+                        selected[file.id] = not selected[file.id] or nil
+                        render(true)
+                    end)
+                end
+            end
+        else
+            if #self.history > 0 then
+                add(_(".. [Back]"), function()
+                    local last = table.remove(self.history)
+                    UIManager:close(menu)
+                    self:browse(context, last.id, last.name)
+                end)
+            end
+            if file_count > 0 then
+                add(_("Select files"), function() selected = {}; render() end)
+            end
+            for _, file in ipairs(files) do
+                if file.mimeType == folder_type then
+                    add("[DIR] " .. file.name, function()
+                        self.history[#self.history + 1] = { id = folder_id, name = folder_name }
+                        UIManager:close(menu)
+                        self:browse(context, file.id, file.name)
+                    end)
+                else
+                    add(file.name, function() self:download(file, context) end)
+                end
+            end
+        end
+        if menu then
+            -- -1 asks KOReader to keep the current page when a file is toggled.
+            menu:switchItemTable(menu_title, items, keep_page and -1 or nil)
+        else
+            menu = Menu:new{ title = menu_title, item_table = items }
+            self.current_menu = menu
+            UIManager:show(menu)
+        end
+    end
+    render()
+end
+
 function GDrive:download(file, context)
+    self:showDownloadDialog({ file }, context, false)
+end
+
+function GDrive:showDownloadDialog(files, context, batch, on_complete)
     context = context or self:getContext(true)
     if not self:isCurrentContext(context) then return end
     local ButtonDialog = require("ui/widget/buttondialog")
     local T = require("ffi/util").template
+    local file = files[1]
     local clean_name = file.name:gsub("[\\/]", "_")
     local dir = self.settings.download_dir
     local dialog
 
     local function title()
+        if batch then
+            return T(_("Download selected files (%1)\n\nDownload folder:\n%2\n\nExisting files will be skipped."), #files, dir)
+        end
         return T(_("Download %1\n\nDownload folder:\n%2"), clean_name, dir)
     end
     local function selectFolder(path)
@@ -837,15 +915,22 @@ function GDrive:download(file, context)
                             return
                         end
                         UIManager:close(dialog)
+                        local function rememberFolder()
+                            if self.settings.download_dir ~= selected_dir then
+                                self.settings.download_dir = selected_dir
+                                self:save()
+                            end
+                        end
+                        if batch then
+                            require("download").startBatch(files, selected_dir, context.auth, rememberFolder, function()
+                                return self:isCurrentContext(context)
+                            end, on_complete)
+                            return
+                        end
                         local dest_path = selected_dir:gsub("/+$", "") .. "/" .. clean_name
                         local function start()
                             if not self:checkDownloadContext(context) then return end
-                            require("download").start(file, dest_path, context.auth, function()
-                                if self.settings.download_dir ~= selected_dir then
-                                    self.settings.download_dir = selected_dir
-                                    self:save()
-                                end
-                            end)
+                            require("download").start(file, dest_path, context.auth, rememberFolder)
                         end
                         local mode = lfs.attributes(dest_path, "mode")
                         if mode == "directory" then

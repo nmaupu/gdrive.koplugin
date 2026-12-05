@@ -7,7 +7,7 @@ Two-way sync for highlights, bookmarks, reading progress, and vocabulary across 
 - **3-way merge sync** — annotations are merged intelligently, not overwritten. Edits on multiple devices are combined without data loss (same approach as [AnnotationSync](https://github.com/nicholasgasior/koreader-plugin-annotation-sync))
 - **Vocabulary sync** — syncs `vocabulary_builder.sqlite3` (timestamp-based, newer wins)
 - **Auto-sync** — syncs on book open by default; sync on close is opt-in
-- **Browse & download** — browse your Google Drive and download files to your device
+- **Browse & download** — download single files or a selection from one Drive folder
 - **Per-book sync** — each book's annotations are identified by content hash, so renaming or moving files doesn't break sync
 
 ## Installation
@@ -72,7 +72,8 @@ Browse starts at `folder_id` when set. Sync defaults to the selected account's *
 - **Tools → Google Drive → Sync** — manually sync the current book's annotations
 - **Tools → Google Drive → Sync Vocabulary** — manually sync the vocabulary database
 - **Tools → Google Drive → Browse** — files and folders sort by name, with numbers in natural order (Chapter 2 before Chapter 10). Select a file and tap **Choose folder** to browse for a destination or **Edit path** to type one. **Edit path** is also available inside the folder picker and starts with the folder you're viewing. Append a folder name and confirm **Create folder** if it doesn't exist, then tap **Download**.
-- The last successful download folder is remembered across restarts. Downloads show progress and **Cancel**. Failed or cancelled downloads don't change the remembered folder, replace an existing file, or leave a partial one.
+- **Batch downloads** — in **Browse**, tap **Select files**, tap individual files or **Select all**, then tap **Download selected** and choose one destination. The selection applies to the current folder only, not its subfolders. The dialog shows the current file number (for example **3 of 12**) and a progress bar for that file, or a byte count if its size is unknown. Existing local files are skipped. **Cancel** stops the transfer and the remaining queue without removing files already saved.
+- The last successful download folder is remembered across restarts. Failed or cancelled transfers don't change the remembered folder, replace an existing file, or leave a partial one.
 - **Settings → Auto-sync on open** — sync automatically when opening a book. Drive requests run in the background so you can keep reading. If you turn a page while sync is in progress, it won't jump you back to the remote position. Leaving the book or changing profiles discards pending results.
 - **Settings → Auto-sync on close** — off by default. Enabling it can delay the return to the file browser while Drive responds. Use **Sync** if you want to upload annotation changes before leaving with this option off.
 - **Settings → Auto-sync vocabulary** — toggle automatic vocabulary sync

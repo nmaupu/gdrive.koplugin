@@ -66,7 +66,10 @@ local deps = {
         end,
     },
     ['ffi/util'] = {
-        template = function(s, value) return (s:gsub('%%1', function() return tostring(value) end)) end,
+        template = function(s, ...)
+            local args = { ... }
+            return (s:gsub('%%(%d)', function(i) return tostring(args[tonumber(i)]) end))
+        end,
         runInSubProcess = function(func)
             spawn_attempts = spawn_attempts + 1
             if fail_spawn then return false end
@@ -218,9 +221,101 @@ local function run()
     assert(get(dest) == 'previous' and shown.text:find('failed') and saved_count == 1,
         'rename failure must preserve the destination and not report success')
     reset()
+
+    local batch_dir = dir .. '/batch'
+    assert(vim.uv.fs_mkdir(batch_dir, 448))
+    put(batch_dir .. '/Existing.cbz', 'existing')
+    local attempted, successes, completions = {}, 0, 0
+    local function on_complete() completions = completions + 1 end
+    network.downloadFileStream = function(token, id, path)
+        assert(in_worker and token == 'cached')
+        attempted[#attempted + 1] = id
+        put(path, '1234')
+        if id == 'failure' then return false end
+        coroutine.yield()
+        put(path, '5678', 'ab')
+        return true
+    end
+    assert(download.startBatch, 'a batch must use one sequential background queue')
+    download.startBatch({
+        { id = 'existing', name = 'Existing.cbz', size = '8' },
+        { id = 'first', name = 'Chapter/One.cbz', size = '8' },
+        { id = 'collision', name = 'Chapter_One.cbz', size = '8' },
+        { id = 'failure', name = 'Failed.cbz', size = '8' },
+        { id = 'unknown', name = 'Unknown.cbz' },
+    }, batch_dir, auth, function() successes = successes + 1 end, nil, on_complete)
+    dialog = assert(shown)
+    assert(dialog.title:find('2 of 5', 1, true) and dialog.progress.percentage == 0)
+    run_worker()
+    tick()
+    assert(dialog.progress.percentage == 0.5 and successes == 0, 'batch progress bar must measure the current file')
+    run_worker()
+    tick()
+    assert(shown.title:find('4 of 5', 1, true) and shown.progress.percentage == 0,
+        'after skipping the name collision, the next file starts at zero')
+    run_worker()
+    tick()
+    assert(shown.title:find('5 of 5', 1, true) and shown.progress.text:find('0'),
+        'continue after failure and use bytes for a file with unknown size')
+    run_worker()
+    tick()
+    assert(shown.progress.text:find('4'))
+    run_worker()
+    tick()
+    assert(shown.text:find('Saved: 2') and shown.text:find('Skipped: 2') and shown.text:find('Failed: 1'))
+    assert(successes == 2 and #queue == 0 and table.concat(attempted, ',') == 'first,failure,unknown')
+    assert(completions == 0, 'a failed batch must not signal successful completion')
+    assert(get(batch_dir .. '/Existing.cbz') == 'existing', 'existing destination must be left intact')
+    assert(vim.deep_equal(vim.fn.readdir(batch_dir), { 'Chapter_One.cbz', 'Existing.cbz', 'Unknown.cbz' }),
+        'only complete files should be visible after a batch')
+
+    attempted, successes = {}, 0
+    download.startBatch({
+        { id = 'complete', name = 'Complete.cbz', size = 8 },
+        { id = 'cancelled', name = 'Cancelled.cbz', size = 8 },
+        { id = 'never', name = 'Never.cbz', size = 8 },
+    }, batch_dir, auth, function() successes = successes + 1 end, nil, on_complete)
+    run_worker()
+    run_worker()
+    tick()
+    dialog = assert(shown)
+    run_worker()
+    dialog.buttons[1][1].callback()
+    tick()
+    tick()
+    assert(successes == 1 and #queue == 0 and table.concat(attempted, ',') == 'complete,cancelled')
+    assert(get(batch_dir .. '/Complete.cbz') == '12345678' and not vim.uv.fs_stat(batch_dir .. '/Cancelled.cbz'))
+    assert(shown.text:find('cancelled') and shown.text:find('Saved: 1'), 'cancel stops the queue but keeps completed files')
+    assert(completions == 0, 'a cancelled batch must not signal successful completion')
+
+    download.startBatch({ { id = 'race', name = 'Late.cbz', size = 8 } }, batch_dir, auth, nil, nil, on_complete)
+    run_worker()
+    put(batch_dir .. '/Late.cbz', 'appeared mid-transfer')
+    run_worker()
+    tick()
+    assert(get(batch_dir .. '/Late.cbz') == 'appeared mid-transfer' and shown.text:find('Skipped: 1'))
+    assert(completions == 1, 'a batch with no remaining files must signal successful completion exactly once')
+
+    download.startBatch({
+        { id = 'existing', name = 'Existing.cbz', size = 8 },
+        { id = 'save', name = 'Saved.cbz', size = 8 },
+    }, batch_dir, auth, nil, nil, function()
+        assert(get(batch_dir .. '/Saved.cbz') == '12345678', 'batch completion must run after publication')
+        on_complete()
+    end)
+    run_worker()
+    tick()
+    assert(completions == 1, 'a partial transfer is not a completed batch')
+    run_worker()
+    tick()
+    assert(completions == 2, 'saving the last file must signal successful completion')
+
+    download.startBatch({ { id = 'existing', name = 'Existing.cbz', size = 8 } }, batch_dir, auth, nil, nil, on_complete)
+    assert(completions == 3 and #queue == 0 and shown.text:find('Skipped: 1'),
+        'an all-skipped batch must complete without scheduling a worker')
 end
 
 local ok, err = pcall(run)
 vim.fn.delete(dir, 'rf')
 assert(ok, err)
-print('PASS: child process, progress, token refresh, cancellation, publication, and cleanup')
+print('PASS: single and batch progress, cancellation, skip handling, token refresh, and safe publication')

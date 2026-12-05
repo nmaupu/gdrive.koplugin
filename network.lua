@@ -27,7 +27,7 @@ function M.request(params)
         request_params.headers["Content-Length"] = #params.body
     end
     
-    local ok_req, res, code, headers, status = pcall(https.request, request_params)
+    local ok_req, res, code, _, status = pcall(https.request, request_params)
     if not ok_req then return nil, 0, tostring(res) end
     
     return table.concat(response_body), code, status
@@ -38,7 +38,7 @@ function M.refreshToken(client_id, client_secret, refresh_token)
         "client_id=%s&client_secret=%s&refresh_token=%s&grant_type=refresh_token", 
         client_id, client_secret, refresh_token
     )
-    local res_body, code, status = M.request({
+    local res_body, _, status = M.request({
         url = TOKEN_URL,
         method = "POST",
         headers = { ["Content-Type"] = "application/x-www-form-urlencoded" },
@@ -91,18 +91,36 @@ end
 function M.listFiles(access_token, folder_id)
     local q = folder_id and ("'" .. folder_id .. "' in parents and trashed = false") or "'root' in parents and trashed = false"
     local q_enc = q:gsub(" ", "%%20"):gsub("'", "%%27"):gsub("=", "%%3D")
-    local url = "https://www.googleapis.com/drive/v3/files?pageSize=100&orderBy=name_natural"
-        .. "&fields=files(id,name,mimeType,size)&q=" .. q_enc
+    local url = "https://www.googleapis.com/drive/v3/files?pageSize=1000&orderBy=name_natural"
+        .. "&fields=nextPageToken,files(id,name,mimeType,size)&q=" .. q_enc
 
-    local res_body = M.request({
-        url = url,
-        headers = { ["Authorization"] = "Bearer " .. access_token }
-    })
-    
-    if not res_body then return nil, "Network Error" end
-    local ok, data = pcall(json.decode, res_body)
-    if ok and data and data.files then return data end
-    return nil, "Parse Error"
+    local files, seen_files, seen_cursors = {}, {}, {}
+    local next_url = url
+    while true do
+        local body, code = M.request({
+            url = next_url,
+            headers = { ["Authorization"] = "Bearer " .. access_token },
+        })
+        if code ~= 200 or not body then return nil, "Network Error" end
+        local ok, page = pcall(json.decode, body)
+        if not ok or type(page) ~= "table" or type(page.files) ~= "table" then return nil, "Parse Error" end
+        for _, file in ipairs(page.files) do
+            if type(file) ~= "table" or type(file.id) ~= "string" or type(file.name) ~= "string" then
+                return nil, "Parse Error"
+            end
+            if not seen_files[file.id] then
+                seen_files[file.id] = true
+                files[#files + 1] = file
+            end
+        end
+        local cursor = page.nextPageToken
+        if cursor == nil or cursor == "" then break end
+        if type(cursor) ~= "string" or seen_cursors[cursor] then return nil, "Invalid page token" end
+        seen_cursors[cursor] = true
+        local encoded = cursor:gsub("[^%w%-%._~]", function(char) return string.format("%%%02X", char:byte()) end)
+        next_url = url .. "&pageToken=" .. encoded
+    end
+    return { files = files }
 end
 
 function M.uploadFile(access_token, local_path, name, parent_id)

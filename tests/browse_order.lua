@@ -19,4 +19,28 @@ end
 
 check(nil, 'root')
 check('shared_folder', 'shared_folder')
-print('PASS: natural name ordering for My Drive and nested folders')
+
+local requests = 0
+local function mockPages(next_response, next_status)
+    requests = 0
+    network.request = function(request)
+        requests = requests + 1
+        if requests == 1 then
+            assert(not request.url:find('pageToken=', 1, true))
+            return '{"nextPageToken":"a+/=","files":[{"id":"one","name":"Chapter 2.cbz"}]}', 200
+        end
+        assert(request.url:find('pageToken=a%2B%2F%3D', 1, true), 'page token must be URL encoded')
+        assert(request.url:find('orderBy=name_natural', 1, true), 'later pages must keep the same ordering')
+        return next_response, next_status
+    end
+end
+mockPages('{"files":[{"id":"one","name":"Chapter 2.cbz"},{"id":"two","name":"Chapter 10.cbz"}]}', 200)
+local listing = assert(network.listFiles('test-token', 'shared_folder'))
+assert(requests == 2 and #listing.files == 2 and listing.files[1].id == 'one' and listing.files[2].id == 'two',
+    'Select all needs a single entry per file in Drive order, even if pages overlap')
+
+mockPages('{}', 503)
+assert(not network.listFiles('test-token', 'shared_folder'), 'a failed page must not be presented as a complete list')
+mockPages('{"nextPageToken":"a+/=","files":[]}', 200)
+assert(not network.listFiles('test-token', 'shared_folder') and requests == 2, 'reject a repeated page token')
+print('PASS: natural order, Drive pagination, encoded tokens, and incomplete listing failures')
