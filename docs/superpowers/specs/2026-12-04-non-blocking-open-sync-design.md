@@ -1,0 +1,27 @@
+# Non-blocking book-open sync
+
+## Problem and scope
+
+On the BOOX Go 10.3 Gen II Lumi, Android repeatedly reported touch input timeouts while KOReader's Lua thread waited in LuaSec/LuaSocket. Disabling **Auto-sync on open** stopped the observed alerts; re-enabling it reproduced the same trace after book open. The existing delay schedules the sync on the UI thread, not in the background. The exact slow Drive request is not known and is not required to move all book-open network waits off that thread.
+
+Keep the current book-open default and toggles. Keep annotation merge, progress pull and vocabulary sync in scope. Keep existing account selection, credential storage, and the default private sync folder. Do not redesign Browse, download destinations, manual sync, or the opt-in close sync in this change. Manual sync and explicitly enabled close sync can still wait for Drive.
+
+## Design
+
+Use KOReader's existing background-process API, which this plugin already uses for downloads. Batch network work in at most two short-lived workers per book-open sync, not one fork per HTTP call. Do not pass live UI/document objects to workers or rely on changes to inherited state coming back to the parent. Use KOReader timers to check for results without waiting on the worker. Use a unique job staging directory and publish complete results, not partially written staging files. Use the existing HTTP stack, not a new binary or a newer KOReader-only API. Vet the worker lifecycle on the BOOX: Android can be sensitive to `fork`, and success on desktop alone does not establish that the workaround is safe there.
+
+1. **Fetch in the background.** The open hook captures the document and profile revision before the existing three-second delay. Recheck both before starting a job, and capture the sync destination, credentials, starting reading position, and enabled options for that job. A worker refreshes the token if needed, looks up the sync target and remote files, and stages the data and metadata that are needed locally. A failed remote lookup or fetch is not equivalent to a missing file; it must not cause an upload that would overwrite unseen data. When practical, an independent sync phase may still succeed if another fails.
+2. **Apply on the UI thread.** Check that the job is current, the same document is still open, and sync is still enabled. Use the live annotation list when merging so a note added during the fetch survives. Keep the existing per-account, per-destination merge snapshot. Apply remote progress only if the reader has not moved since the job started; never jump another book. Guard replacement of the vocabulary database if the local copy changed while fetching, including an SQLite WAL change if present. Work that requires KOReader APIs stays on this thread; no Drive call runs here.
+3. **Upload in the background.** If the merge or vocabulary requires upload, hand immutable staged files and pinned remote IDs to a worker. Advance the annotation snapshot only for a confirmed upload and with the exact bytes that were sent, never a later reread of a mutable local file. No credentials in process arguments, staged result metadata on disk, or diagnostics. Keep any token state transfer in-process/pipe or let the worker acquire its own token. On timeouts, worker errors, or launch failure, clean up without a synchronous fallback.
+
+## Lifecycle and conflicts
+
+- One book-open job at a time; supersede a pending job when the reader opens a different book. Cancel on close, profile switch/reload, or disabling open sync; check again before applying any result and before starting uploads. Bound each worker's lifetime independently of the HTTP timeout; on cancellation or deadline, request termination and reap it without blocking before removing the directory it can still write. An HTTP write already accepted by Drive cannot be recalled; it must always target the originally captured account and destination, not the current selection.
+- Keep manual/close sync behavior when there is no conflict. Do not let a conflicting sync overlap an in-flight write for the same destination; manual actions can report that a sync is running, and the opt-in close path should not duplicate that write. A pending fetch may be canceled without touching the live book. Unrelated download work remains separate.
+- Keep automatic success and transient failures quiet. Log enough to identify the failed phase without exposing credentials. Local unsynced changes are retained on network failure.
+
+## Verification
+
+- Add a regression test with a deliberately delayed network worker: a simulated input callback runs while sync is pending, and no Drive request occurs on the UI thread.
+- Cover token/folder/cache scoping, stale book and profile results, toggle changes, reading-position and annotation changes during fetch, vocabulary replacement guards, failed upload, and worker cleanup with focused tests. Re-run the existing Lua suite, including the independent opt-in close behavior.
+- On the BOOX running KOReader v2026.07.1, enable open sync, leave close sync off, and reproduce the old sequence (download, open a local book, tap/turn pages during sync). Check that sync still reaches the intended Drive account and that logcat reports no new input timeout. Also check a cold launch and a slow or unavailable network. Do not deploy device changes without asking. Keep work uncommitted.
